@@ -1,0 +1,54 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.eggs/
+.mypy_cache/
+
+# Virtual environment
+.venv/
+venv/
+env/
+
+# Runtime data
+data/snapshots/
+data/sfr.db
+data/*.db
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Environment
+.env
+
+# Testing
+.coverage
+htmlcov/
+.pytest_cache/
+
+# Marimo notebook cache
+__marimo__/
+
+# Ruff
+.ruff_cache/
+
+
+# Debug/exploration artifacts
+all_listings.json
+all_listings.txt
+.superpowers/
+
+# AI Slop
+.agents/
+.claude/
+.gemini/
+.superpowers/
