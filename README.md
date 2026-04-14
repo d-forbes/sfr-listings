@@ -22,21 +22,21 @@ This repository uses [uv](https://github.com/astral-sh/uv) to manage environment
 # 1. Install uv globally
 curl -LsSf https://astral.sh/uv/install.sh | sh
 
-# 2. Setup the project and install all dependencies via the Makefile
-make setup
+# 2. Setup the project and install all dependencies via the justfile
+just setup
 ```
 
 ## Development & Operations
 
-The project ships with a `Makefile` that wraps `uv run` commands, establishing simple developer ergonomics.
+The project ships with a `justfile` that wraps `uv run` commands, establishing simple developer ergonomics.
 
 ```bash
-make install     # Install standard and dev dependencies
-make typecheck   # Run static type checking (MyPy strict mode)
-make lint        # Run linter checks (Ruff)
-make format      # Auto-format codebase (Ruff)
-make test        # Run unit tests (Pytest)
-make ci          # Run lint -> typecheck -> test
+just install     # Install standard and dev dependencies
+just typecheck   # Run static type checking (MyPy strict mode)
+just lint        # Run linter checks (Ruff)
+just format      # Auto-format codebase (Ruff)
+just test        # Run unit tests (Pytest)
+just ci          # Run lint -> typecheck -> test
 ```
 
 ## Usage

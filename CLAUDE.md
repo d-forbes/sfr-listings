@@ -32,7 +32,7 @@ uv run pytest              # run tests with coverage (≥80% enforced)
 uv run mypy src/ tests/    # strict type checking
 uv run ruff check .        # lint (E, F, I, UP, B, N rules)
 uv run ruff format .       # format
-make ci                    # lint → typecheck → test
+just ci                    # lint → typecheck → test
 ```
 
 ## Conventions

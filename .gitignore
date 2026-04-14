@@ -16,6 +16,8 @@ env/
 data/snapshots/
 data/sfr.db
 data/*.db
+data/*.db-shm
+data/*.db-wal
 
 # IDE
 .idea/
