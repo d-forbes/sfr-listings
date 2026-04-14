@@ -14,6 +14,7 @@ env/
 
 # Runtime data
 data/snapshots/
+data/markets/
 data/sfr.db
 data/*.db
 data/*.db-shm

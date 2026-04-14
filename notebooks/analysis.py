@@ -1,818 +1,1350 @@
 import marimo
 
 __generated_with = "0.23.0"
-app = marimo.App(width="full")
+app = marimo.App(width="medium")
 
 
 @app.cell
 def _():
-    import json
-
-    import altair as alt
     import marimo as mo
     import pandas as pd
+    import sqlite3
+    import altair as alt
+    from pathlib import Path
+    import json
 
-    from sfr.db import get_connection
-
-    alt.theme.enable("dark")
-    return alt, get_connection, json, mo, pd
-
-
-@app.cell
-def _(get_connection, pd):
-    """Load all data once at notebook startup — never re-runs unless the cell changes."""
-    with get_connection() as _conn:
-        df_all = pd.read_sql(
-            """
-            SELECT l.*, s.fetched_at
-            FROM listings l
-            JOIN snapshots s ON l.snapshot_id = s.id
-            """,
-            _conn,
-        )
-        df_snapshots = pd.read_sql(
-            "SELECT * FROM snapshots ORDER BY fetched_at",
-            _conn,
-        )
-        df_diff_changes = pd.read_sql(
-            """
-            SELECT dc.*, d.computed_at, d.snapshot_old_id, d.snapshot_new_id
-            FROM diff_changes dc
-            JOIN diffs d ON dc.diff_id = d.id
-            WHERE dc.field IS NOT NULL
-            """,
-            _conn,
-        )
-        df_lifecycle = pd.read_sql("SELECT * FROM listing_lifecycle", _conn)
-
-    # Parse date columns — turn_eta/available_date/listing_date are plain date strings (tz-naive)
-    df_all["fetched_at"] = pd.to_datetime(df_all["fetched_at"], utc=True)
-    df_all["turn_eta"] = pd.to_datetime(df_all["turn_eta"], errors="coerce")
-    df_all["available_date"] = pd.to_datetime(df_all["available_date"], errors="coerce")
-    df_all["listing_date"] = pd.to_datetime(df_all["listing_date"], errors="coerce")
-    df_snapshots["fetched_at"] = pd.to_datetime(df_snapshots["fetched_at"], utc=True)
-    df_lifecycle["first_seen_at"] = pd.to_datetime(df_lifecycle["first_seen_at"], utc=True)
-    df_lifecycle["last_seen_at"] = pd.to_datetime(df_lifecycle["last_seen_at"], utc=True)
-    df_diff_changes["computed_at"] = pd.to_datetime(df_diff_changes["computed_at"], utc=True)
-    return df_all, df_diff_changes, df_lifecycle, df_snapshots
+    return Path, alt, mo, pd, sqlite3
 
 
-@app.cell
-def _(df_all, df_snapshots, mo):
-    """Create global filter widgets. Default: all metros/bedrooms, latest snapshot, not renovated-only."""
-    _metros = sorted(df_all["metro_code"].dropna().unique().tolist())
-    _beds = sorted(df_all["bedrooms"].dropna().unique().astype(int).tolist())
-    _snap_ids = df_snapshots["id"].tolist()
+@app.cell(hide_code=True)
+def _(Path, pd, sqlite3):
+    DB_PATH = Path("data/sfr.db")
 
-    metro_filter = mo.ui.multiselect(options=_metros, label="Metro")
-    bedroom_filter = mo.ui.multiselect(
-        options=[str(b) for b in _beds], label="Bedrooms"
-    )
-    snapshot_filter = mo.ui.slider(
-        start=int(min(_snap_ids)),
-        stop=int(max(_snap_ids)),
-        value=int(max(_snap_ids)),
+
+    def query(sql, params=()):
+        with sqlite3.connect(DB_PATH) as conn:
+            return pd.read_sql_query(sql, conn, params=params)
+
+    return (query,)
+
+
+@app.cell(hide_code=True)
+def _(query):
+    snapshots_df = query("""
+        SELECT id, fetched_at, total_listings, is_partial
+        FROM snapshots
+        ORDER BY fetched_at
+    """)
+    return (snapshots_df,)
+
+
+@app.cell(hide_code=True)
+def _(mo, query, snapshots_df):
+    # Snapshot selector — keys are display labels, values are snapshot IDs
+    snap_opts = {
+        row["fetched_at"][:16]: int(row["id"])
+        for _, row in snapshots_df.iterrows()
+    }
+    snap_keys = list(snap_opts.keys())
+    snapshot_select = mo.ui.dropdown(
+        options=snap_keys,
+        value=snap_keys[-1],
         label="Snapshot",
     )
-    renovated_filter = mo.ui.checkbox(label="Renovated only")
-    return bedroom_filter, metro_filter, renovated_filter, snapshot_filter
 
+    # Metro filter
+    metros_all = query(
+        "SELECT DISTINCT metro_code FROM listings ORDER BY metro_code"
+    )["metro_code"].tolist()
+    metro_select = mo.ui.multiselect(options=metros_all, label="Metro filter")
 
-@app.cell
-def _(bedroom_filter, metro_filter, mo, renovated_filter, snapshot_filter):
-    mo.hstack(
-        [metro_filter, bedroom_filter, snapshot_filter, renovated_filter],
-        gap=2,
-    )
-    return
+    # Bedroom filter
+    bedroom_select = mo.ui.multiselect(options=[1, 2, 3, 4, 5], label="Bedrooms")
 
+    # Renovated toggle
+    renovated_toggle = mo.ui.switch(label="Renovated only")
 
-@app.cell
-def _(
-    bedroom_filter,
-    df_all,
-    df_snapshots,
-    metro_filter,
-    renovated_filter,
-    snapshot_filter,
-):
-    """Apply filters → df_snap drives Sections ① and ②."""
-    _snap_id = int(snapshot_filter.value)
-    df_snap = df_all[df_all["snapshot_id"] == _snap_id].copy()
-
-    if metro_filter.value:
-        df_snap = df_snap[df_snap["metro_code"].isin(metro_filter.value)]
-    if bedroom_filter.value:
-        df_snap = df_snap[
-            df_snap["bedrooms"].isin([int(b) for b in bedroom_filter.value])
+    mo.vstack(
+        [
+            mo.md("## Global Filters"),
+            mo.hstack(
+                [snapshot_select, metro_select, bedroom_select, renovated_toggle],
+                gap="1rem",
+            ),
         ]
-    if renovated_filter.value:
-        df_snap = df_snap[df_snap["is_newly_renovated"] == 1]
-
-    _sub = df_snapshots[df_snapshots["id"] == _snap_id]
-    if _sub.empty:
-        _snap_id = int(df_snapshots["id"].max())
-        _sub = df_snapshots[df_snapshots["id"] == _snap_id]
-    _info = _sub.iloc[0]
-    filter_summary = (
-        f"{len(df_snap)} listings · "
-        f"{df_snap['metro_code'].nunique()} metros · "
-        f"Snapshot #{_snap_id} "
-        f"({_info['fetched_at'].strftime('%Y-%m-%d %H:%M')} UTC)"
     )
-    return df_snap, filter_summary
+    return snap_opts, snapshot_select
 
 
-@app.cell
-def _(filter_summary, mo):
-    mo.md(f"""
-    **{filter_summary}**
-    """)
-    return
+@app.cell(hide_code=True)
+def _(snap_opts, snapshot_select):
+    selected_snap = snap_opts[snapshot_select.value]
+    return (selected_snap,)
 
 
-@app.cell
+@app.cell(hide_code=True)
 def _(mo):
     mo.md("""
-    ---
-    ## ① Portfolio Pulse
+    # 1  Portfolio Snapshot KPIs
     """)
     return
 
 
-@app.cell
-def _(df_lifecycle, df_snap, mo):
-    """KPI row: 4 stat cards."""
-    _n = len(df_snap)
-    _delisted = int((df_lifecycle["current_status"] == "delisted").sum())
-    _metros = int(df_snap["metro_code"].nunique())
-    _reno_pct = (
-        int(df_snap["is_newly_renovated"].sum()) / _n * 100 if _n > 0 else 0.0
-    )
+@app.cell(hide_code=True)
+def _(mo, query, selected_snap):
+    _kpi = query(
+        """
+        SELECT
+            COUNT(*) AS active_listings,
+            COUNT(DISTINCT metro_code) AS metros,
+            COUNT(DISTINCT state) AS states,
+            COUNT(DISTINCT postal_code) AS zip_codes,
+            ROUND(AVG(rent), 0) AS avg_rent,
+            SUM(CASE WHEN is_tourable THEN 1 ELSE 0 END) AS tourable,
+            SUM(CASE WHEN price_drop IS NOT NULL AND price_drop != 0 THEN 1 ELSE 0 END) AS with_price_drop
+        FROM listings
+        WHERE snapshot_id = ?
+    """,
+        (selected_snap,),
+    ).iloc[0]
+
+    _lc = query("""
+        SELECT COUNT(*) AS delisted FROM listing_lifecycle WHERE current_status = 'delisted'
+    """).iloc[0]["delisted"]
+
     mo.hstack(
         [
-            mo.stat(label="Active Listings", value=str(_n)),
-            mo.stat(label="Delisted Units (all-time)", value=str(_delisted)),
-            mo.stat(label="Metros", value=str(_metros)),
-            mo.stat(label="Newly Renovated", value=f"{_reno_pct:.0f}%"),
+            mo.stat(
+                label="Active Listings", value=f"{int(_kpi['active_listings']):,}"
+            ),
+            mo.stat(label="Delisted (all-time)", value=f"{int(_lc):,}"),
+            mo.stat(label="Metros Covered", value=str(int(_kpi["metros"]))),
+            mo.stat(label="States Covered", value=str(int(_kpi["states"]))),
+            mo.stat(label="Zip Codes", value=str(int(_kpi["zip_codes"]))),
+            mo.stat(label="Avg Rent", value=f"${int(_kpi['avg_rent']):,}"),
+            mo.stat(label="Tourable Units", value=f"{int(_kpi['tourable']):,}"),
+            mo.stat(
+                label="With Price Drop", value=f"{int(_kpi['with_price_drop']):,}"
+            ),
+        ],
+        gap="1rem",
+        wrap=True,
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md("""
+    # 2  Geographic Concentration
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(alt, mo, query, selected_snap):
+    _state_df = query(
+        """
+        SELECT state,
+            COUNT(*) AS listings,
+            COUNT(DISTINCT metro_code) AS metros,
+            ROUND(AVG(rent), 0) AS avg_rent
+        FROM listings WHERE snapshot_id = ?
+        GROUP BY state ORDER BY listings DESC
+    """,
+        (selected_snap,),
+    )
+
+    _chart_states = (
+        alt.Chart(_state_df, title="Listings by State")
+        .mark_bar()
+        .encode(
+            x=alt.X("listings:Q", title="Listings"),
+            y=alt.Y("state:N", sort="-x", title="State"),
+            tooltip=["state", "listings", "metros", "avg_rent"],
+            color=alt.Color(
+                "avg_rent:Q",
+                scale=alt.Scale(scheme="blues"),
+                legend=alt.Legend(title="Avg Rent"),
+            ),
+        )
+        .properties(height=400)
+    )
+
+    mo.vstack([mo.md("### 2a  State-Level Summary"), _chart_states])
+    return
+
+
+@app.cell(hide_code=True)
+def _(alt, mo, query, selected_snap):
+    _metro_df = query(
+        """
+        SELECT metro_code, state,
+            COUNT(*) AS listings,
+            ROUND(AVG(rent), 0) AS avg_rent
+        FROM listings WHERE snapshot_id = ?
+        GROUP BY metro_code ORDER BY listings DESC LIMIT 15
+    """,
+        (selected_snap,),
+    )
+
+    _chart_metros = (
+        alt.Chart(_metro_df, title="Top 15 Metros by Listing Count")
+        .mark_bar()
+        .encode(
+            x=alt.X("listings:Q", title="Listings"),
+            y=alt.Y("metro_code:N", sort="-x", title="Metro"),
+            color=alt.Color("state:N", legend=alt.Legend(title="State")),
+            tooltip=["metro_code", "state", "listings", "avg_rent"],
+        )
+        .properties(height=350)
+    )
+
+    mo.vstack([mo.md("### 2b  Top 15 Metros"), _chart_metros])
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md("""
+    # 3  Rent Distribution & Segmentation
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(alt, mo, query, selected_snap):
+    _listings_df = query(
+        """
+        SELECT rent, CAST(bedrooms AS TEXT) AS bedrooms, unit_size
+        FROM listings WHERE snapshot_id = ?
+        ORDER BY rent
+    """,
+        (selected_snap,),
+    )
+
+    # 3a: Histogram of rent distribution
+    _hist = (
+        alt.Chart(_listings_df.dropna(subset=["rent"]), title="Rent Distribution")
+        .mark_bar(opacity=0.8)
+        .encode(
+            x=alt.X("rent:Q", bin=alt.Bin(step=50), title="Rent ($)"),
+            y=alt.Y("count():Q", title="# Listings"),
+            tooltip=["count()"],
+        )
+        .properties(width=500, height=250)
+    )
+
+    # 3b: Bedroom mix
+    _bed_df = query(
+        """
+        SELECT bedrooms,
+            COUNT(*) AS count,
+            ROUND(AVG(rent), 0) AS avg_rent
+        FROM listings WHERE snapshot_id = ?
+        GROUP BY bedrooms ORDER BY bedrooms
+    """,
+        (selected_snap,),
+    )
+
+    _bed_bar = (
+        alt.Chart(_bed_df, title="Bedroom Mix")
+        .mark_bar()
+        .encode(
+            x=alt.X("bedrooms:O", title="Bedrooms"),
+            y=alt.Y("count:Q", title="# Listings"),
+            color=alt.Color(
+                "avg_rent:Q",
+                scale=alt.Scale(scheme="viridis"),
+                legend=alt.Legend(title="Avg Rent"),
+            ),
+            tooltip=["bedrooms", "count", "avg_rent"],
+        )
+        .properties(width=250, height=250)
+    )
+
+    # 3c: Renovation premium (2-4 BR only)
+    _reno_df = query(
+        """
+        SELECT bedrooms, is_newly_renovated AS renovated,
+            COUNT(*) AS count,
+            ROUND(AVG(rent), 0) AS avg_rent,
+            ROUND(COALESCE(AVG(unit_size), 0), 0) AS avg_sqft
+        FROM listings WHERE snapshot_id = ? AND bedrooms IN (2,3,4)
+          AND is_newly_renovated IS NOT NULL
+        GROUP BY bedrooms, is_newly_renovated
+    """,
+        (selected_snap,),
+    )
+
+    if len(_reno_df) > 0:
+        _reno_df["label"] = _reno_df["renovated"].map(
+            {1: "Renovated", 0: "Standard"}
+        )
+        _reno_viz = (
+            alt.Chart(
+                _reno_df[["bedrooms", "label", "count", "avg_rent", "avg_sqft"]],
+                title="Renovation Premium (2-4 BR)",
+            )
+            .mark_bar()
+            .encode(
+                x=alt.X("bedrooms:O", title="Bedrooms"),
+                y=alt.Y(
+                    "avg_rent:Q", title="Avg Rent ($)", scale=alt.Scale(zero=False)
+                ),
+                color=alt.Color("label:N", legend=alt.Legend(title="Type")),
+                xOffset="label:N",
+                tooltip=["bedrooms", "label", "count", "avg_rent", "avg_sqft"],
+            )
+            .properties(width=300, height=250)
+        )
+    else:
+        _reno_viz = mo.md("*No renovation data for current filter*")
+
+    # 3d: Scatter rent vs size (drop nulls, select only needed cols)
+    _scatter_df = _listings_df.dropna(subset=["unit_size", "rent"])[
+        ["rent", "bedrooms", "unit_size"]
+    ].copy()
+
+    _scatter = (
+        alt.Chart(_scatter_df, title="Rent vs Unit Size")
+        .mark_circle(opacity=0.4, size=30)
+        .encode(
+            x=alt.X("unit_size:Q", title="Sq Ft"),
+            y=alt.Y("rent:Q", title="Rent ($)"),
+            color=alt.Color("bedrooms:N", legend=alt.Legend(title="BR")),
+            tooltip=["rent", "unit_size", "bedrooms"],
+        )
+        .properties(width=320, height=250)
+    )
+
+    mo.vstack(
+        [
+            _hist,
+            mo.hstack([_bed_bar, _reno_viz, _scatter], gap="1rem"),
         ]
     )
     return
 
 
-@app.cell
-def _(alt, df_all, df_snapshots):
-    """Snapshot coverage timeline — listing count per snapshot."""
-    _counts = (
-        df_all.groupby("snapshot_id")
-        .size()
-        .reset_index(name="listings")
-        .merge(
-            df_snapshots[["id", "fetched_at"]],
-            left_on="snapshot_id",
-            right_on="id",
-        )
-    )
-    alt.Chart(_counts).mark_line(point=True).encode(
-        x=alt.X("fetched_at:T", title="Fetched At"),
-        y=alt.Y("listings:Q", title="Listing Count", scale=alt.Scale(zero=False)),
-        tooltip=[
-            alt.Tooltip("fetched_at:T", title="Fetched"),
-            alt.Tooltip("listings:Q", title="Listings"),
-        ],
-    ).properties(
-        width="container", height=200, title="Listings Per Snapshot (2-Day Window)"
-    )
-    return
-
-
-@app.cell
-def _(alt, df_snap, mo):
-    """Bedroom mix + Top-15 metro concentration side by side."""
-    _bed_chart = (
-        alt.Chart(df_snap)
-        .mark_bar(color="#89b4fa")
-        .encode(
-            x=alt.X("count():Q", title="Listings"),
-            y=alt.Y("bedrooms:O", title="Bedrooms", sort="-x"),
-            tooltip=["bedrooms:O", "count():Q"],
-        )
-        .properties(width="container", height=180, title="Bedroom Mix")
-    )
-
-    _metro_agg = (
-        df_snap.groupby(["metro_code", "state"])
-        .size()
-        .reset_index(name="count")
-        .nlargest(15, "count")
-    )
-    _metro_chart = (
-        alt.Chart(_metro_agg)
-        .mark_bar()
-        .encode(
-            x=alt.X("count:Q", title="Listings"),
-            y=alt.Y("metro_code:N", sort="-x", title="Metro"),
-            color=alt.Color("state:N", title="State"),
-            tooltip=["metro_code:N", "state:N", "count:Q"],
-        )
-        .properties(width="container", height=360, title="Top 15 Metros by Listings")
-    )
-
-    mo.vstack([_bed_chart, _metro_chart])
-    return
-
-
-@app.cell
+@app.cell(hide_code=True)
 def _(mo):
     mo.md("""
-    ---
-    ## ② Scheduling & Turn Pipeline
+    # 4  Market Comps — Rent vs Benchmark
     """)
     return
 
 
-@app.cell
-def _(df_snap, mo, pd):
-    """2a: Pipeline stat cards."""
-    _today = pd.Timestamp.now().normalize()  # tz-naive, matches turn_eta dtype
-    _df = df_snap[df_snap["turn_eta"].notna()].copy()
-    _month_end = _today + pd.offsets.MonthEnd(0)
+@app.cell(hide_code=True)
+def _(alt, mo, pd, query, selected_snap):
+    _comp_summary = query(
+        """
+        SELECT
+            COUNT(*) AS total_combos,
+            SUM(CASE WHEN premium > 0 THEN 1 ELSE 0 END) AS above_market,
+            SUM(CASE WHEN premium <= 0 THEN 1 ELSE 0 END) AS at_or_below,
+            ROUND(AVG(premium), 0) AS avg_premium
+        FROM (
+            SELECT
+                l.postal_code, l.bedrooms,
+                ROUND(AVG(l.rent) - zc.average_rent, 0) AS premium
+            FROM listings l
+            JOIN zip_comps zc ON l.postal_code = zc.zip_code AND l.bedrooms = zc.bedrooms
+            WHERE l.snapshot_id = ?
+            GROUP BY l.postal_code, l.bedrooms
+        )
+    """,
+        (selected_snap,),
+    ).iloc[0]
 
-    _past = int((_df["turn_eta"] < _today).sum())
-    _this_month = int(
-        ((_df["turn_eta"] >= _today) & (_df["turn_eta"] <= _month_end)).sum()
+    _comp_detail = query(
+        """
+        SELECT
+            l.postal_code, l.bedrooms, l.state,
+            ROUND(AVG(l.rent), 0) AS portfolio_avg,
+            zc.average_rent AS comp_avg,
+            ROUND(AVG(l.rent) - zc.average_rent, 0) AS premium
+        FROM listings l
+        JOIN zip_comps zc ON l.postal_code = zc.zip_code AND l.bedrooms = zc.bedrooms
+        WHERE l.snapshot_id = ?
+        GROUP BY l.postal_code, l.bedrooms
+        ORDER BY premium DESC
+    """,
+        (selected_snap,),
     )
-    _future = int((_df["turn_eta"] > _month_end).sum())
 
-    mo.vstack([
-        mo.md("### 2a — Turn ETA Pipeline"),
-        mo.hstack([
-            mo.stat(label="Past-Due ETAs", value=str(_past), caption="still actively listed"),
-            mo.stat(label="Turning This Month", value=str(_this_month)),
-            mo.stat(label="Future Pipeline", value=str(_future)),
-        ]),
-    ])
+    _pct_above = (
+        (_comp_summary["above_market"] / _comp_summary["total_combos"] * 100)
+        if _comp_summary["total_combos"]
+        else 0
+    )
+
+    _kpi_row = mo.hstack(
+        [
+            mo.stat(
+                label="Zip+BR Combos",
+                value=str(int(_comp_summary["total_combos"])),
+            ),
+            mo.stat(
+                label="Above Market",
+                value=f"{int(_comp_summary['above_market'])} ({_pct_above:.1f}%)",
+            ),
+            mo.stat(
+                label="Avg Premium/Discount",
+                value=f"${int(_comp_summary['avg_premium']):+,}",
+            ),
+        ],
+        gap="1rem",
+    )
+
+    # Diverging bar: top 20 premiums + bottom 20 discounts
+    _top = _comp_detail.head(20)
+    _bot = _comp_detail.tail(20)
+    _div_df = pd.concat([_top, _bot]).drop_duplicates()
+    _div_df["label"] = (
+        _div_df["postal_code"].astype(str)
+        + " "
+        + _div_df["bedrooms"].astype(str)
+        + "BR"
+    )
+    _div_df["color"] = _div_df["premium"].apply(
+        lambda x: "above" if x > 0 else "below"
+    )
+
+    _div_chart = (
+        alt.Chart(
+            _div_df[["label", "premium", "color", "state"]],
+            title="Premium / Discount vs Market (Top & Bottom 20)",
+        )
+        .mark_bar()
+        .encode(
+            x=alt.X("premium:Q", title="$/mo vs benchmark"),
+            y=alt.Y("label:N", sort="-x", title=None),
+            color=alt.Color(
+                "color:N",
+                scale=alt.Scale(
+                    domain=["above", "below"], range=["#2ca02c", "#d62728"]
+                ),
+                legend=alt.Legend(title="Position"),
+            ),
+            tooltip=["label", "state", "premium"],
+        )
+        .properties(height=500)
+    )
+
+    mo.vstack([_kpi_row, _div_chart])
     return
 
 
-@app.cell
-def _(alt, df_snap, pd):
-    """2a chart: pipeline bar chart grouped by month."""
-    _today = pd.Timestamp.now().normalize()
-    _month_end = _today + pd.offsets.MonthEnd(0)
-    _df = df_snap[df_snap["turn_eta"].notna()].copy()
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md("""
+    # 5  Snapshot Coverage Timeline
+    """)
+    return
 
-    def _label(d):
-        if d < _today:
-            return "Past-Due"
-        elif d <= _month_end:
+
+@app.cell(hide_code=True)
+def _(alt, pd, query):
+    _snap_trend = query("""
+        SELECT s.id, s.fetched_at, s.total_listings, s.is_partial,
+            (SELECT COUNT(*) FROM listings l WHERE l.snapshot_id = s.id) AS actual_listings
+        FROM snapshots s
+        ORDER BY s.fetched_at
+    """)
+    _snap_trend["fetched_at"] = pd.to_datetime(_snap_trend["fetched_at"])
+
+    _line = (
+        alt.Chart(
+            _snap_trend[["fetched_at", "actual_listings", "is_partial"]],
+            title="Listing Count per Snapshot",
+        )
+        .mark_line(point=True)
+        .encode(
+            x=alt.X("fetched_at:T", title="Date"),
+            y=alt.Y(
+                "actual_listings:Q", title="Listings", scale=alt.Scale(zero=False)
+            ),
+            color=alt.condition(
+                alt.datum.is_partial, alt.value("orange"), alt.value("steelblue")
+            ),
+            tooltip=["fetched_at:T", "actual_listings", "is_partial"],
+        )
+        .properties(width=700, height=300)
+    )
+    _line
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md("""
+    # 6  Change Intelligence
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(alt, mo, query):
+    _field_changes = query("""
+        SELECT dc.field, COUNT(*) AS changes
+        FROM diff_changes dc
+        WHERE dc.change_type = 'modified'
+        GROUP BY dc.field
+        ORDER BY changes DESC
+    """)
+    _total_changes = _field_changes["changes"].sum()
+    _field_changes["pct"] = (
+        _field_changes["changes"] / _total_changes * 100
+    ).round(1)
+
+    _field_bar = (
+        alt.Chart(
+            _field_changes[["field", "changes", "pct"]],
+            title="Field Change Frequency",
+        )
+        .mark_bar()
+        .encode(
+            x=alt.X("changes:Q", title="# Changes"),
+            y=alt.Y("field:N", sort="-x", title="Field"),
+            color=alt.Color(
+                "pct:Q",
+                scale=alt.Scale(scheme="oranges"),
+                legend=alt.Legend(title="% of All"),
+            ),
+            tooltip=["field", "changes", "pct"],
+        )
+        .properties(height=300)
+    )
+
+    _volatile = query("""
+        SELECT dc.unit_number, COUNT(DISTINCT dc.diff_id) AS diffs_appeared_in
+        FROM diff_changes dc
+        WHERE dc.change_type = 'modified'
+        GROUP BY dc.unit_number
+        ORDER BY diffs_appeared_in DESC
+        LIMIT 20
+    """)
+
+    _volatile_bar = (
+        alt.Chart(_volatile, title="Top 20 Most Volatile Units")
+        .mark_bar(color="coral")
+        .encode(
+            x=alt.X("diffs_appeared_in:Q", title="# Diffs"),
+            y=alt.Y("unit_number:N", sort="-x", title="Unit"),
+            tooltip=["unit_number", "diffs_appeared_in"],
+        )
+        .properties(height=400)
+    )
+
+    mo.hstack([_field_bar, _volatile_bar], gap="2rem")
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md("""
+    # 7  Rent Stability & Price Movement
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(alt, mo, pd, query):
+    _rent_changes = query("""
+        SELECT
+            dc.unit_number,
+            d.computed_at,
+            dc.old_value,
+            dc.new_value,
+            CAST(dc.new_value AS REAL) - CAST(dc.old_value AS REAL) AS delta
+        FROM diff_changes dc
+        JOIN diffs d ON dc.diff_id = d.id
+        WHERE dc.field = 'rent' AND dc.change_type = 'modified'
+        ORDER BY d.computed_at
+    """)
+    _rent_changes["delta"] = pd.to_numeric(_rent_changes["delta"], errors="coerce")
+    _rent_changes["computed_at"] = pd.to_datetime(_rent_changes["computed_at"])
+
+    _summary_rc = _rent_changes["delta"].describe()
+
+    _rc_kpi = mo.hstack(
+        [
+            mo.stat(label="Total Rent Changes", value=str(len(_rent_changes))),
+            mo.stat(
+                label="Avg Change", value=f"${_rent_changes['delta'].mean():.0f}"
+            ),
+            mo.stat(
+                label="Largest Decrease",
+                value=f"${_rent_changes['delta'].min():.0f}",
+            ),
+            mo.stat(
+                label="Largest Increase",
+                value=f"+${_rent_changes['delta'].max():.0f}",
+            ),
+        ],
+        gap="1rem",
+    )
+
+    _strip = (
+        alt.Chart(
+            _rent_changes[["unit_number", "delta", "computed_at"]],
+            title="Rent Change Distribution",
+        )
+        .mark_tick(thickness=2, size=30)
+        .encode(
+            x=alt.X("delta:Q", title="Δ Rent ($)"),
+            y=alt.Y("unit_number:N", title=None, axis=None),
+            color=alt.condition(
+                alt.datum.delta > 0, alt.value("green"), alt.value("crimson")
+            ),
+            tooltip=["unit_number", "delta", "computed_at:T"],
+        )
+        .properties(
+            width=600,
+            height=300,
+            title="Strip plot of rent deltas (red = decrease)",
+        )
+    )
+
+    mo.vstack([_rc_kpi, _strip, _rent_changes.sort_values("delta")])
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md("""
+    # 8  Turn Pipeline & Scheduling
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(alt, mo, pd, query, selected_snap):
+    import datetime as _dt
+
+    _today = _dt.date(2026, 4, 14)
+    _month_end = _dt.date(2026, 4, 30)
+
+    _turns = query(
+        """
+        SELECT unit_number, turn_eta, rent, metro_code, state
+        FROM listings
+        WHERE snapshot_id = ? AND turn_eta IS NOT NULL
+    """,
+        (selected_snap,),
+    )
+
+    _turns["turn_eta"] = pd.to_datetime(_turns["turn_eta"]).dt.date
+    _turns["days_until"] = (_turns["turn_eta"] - _today).apply(
+        lambda x: x.days if hasattr(x, "days") else None
+    )
+
+
+    def _bucket(d):
+        if d is None:
+            return "Unknown"
+        if d < 0:
+            b = abs(d)
+            if b <= 14:
+                return "1-14d overdue"
+            if b <= 30:
+                return "15-30d overdue"
+            if b <= 60:
+                return "31-60d overdue"
+            return "60d+ overdue"
+        elif _turns["turn_eta"].iloc[0] <= _month_end:
             return "This Month"
         return "Future"
 
-    _df["pipeline"] = _df["turn_eta"].apply(_label)
-    _df["turn_month"] = _df["turn_eta"].dt.to_period("M").dt.to_timestamp()
 
-    _agg = (
-        _df.groupby(["turn_month", "pipeline"])
-        .size()
-        .reset_index(name="count")
-    )
-
-    alt.Chart(_agg).mark_bar().encode(
-        x=alt.X("turn_month:T", title="Month"),
-        y=alt.Y("count:Q", title="Units"),
-        color=alt.Color(
-            "pipeline:N",
-            scale=alt.Scale(
-                domain=["Past-Due", "This Month", "Future"],
-                range=["#f38ba8", "#f9e2af", "#a6e3a1"],
-            ),
-            title="Status",
-        ),
-        tooltip=["turn_month:T", "pipeline:N", "count:Q"],
-    ).properties(
-        width="container", height=280, title="Turn ETA Pipeline by Month"
-    )
-    return
-
-
-@app.cell
-def _(alt, df_snap, mo, pd):
-    """2b: Overdue ETA analysis — histogram + top-10 table + framing note."""
-    _today = pd.Timestamp.now().normalize()
-    _overdue = df_snap[
-        df_snap["turn_eta"].notna() & (df_snap["turn_eta"] < _today)
-    ].copy()
-    _overdue["days_overdue"] = (_today - _overdue["turn_eta"]).dt.days
-
-    _bins = [0, 14, 30, 60, 9_999]
-    _labels = ["1–14 days", "15–30 days", "31–60 days", "60+ days"]
-    _overdue["bucket"] = pd.cut(
-        _overdue["days_overdue"], bins=_bins, labels=_labels
-    )
-    _hist = (
-        _overdue.groupby("bucket", observed=True)
-        .size()
-        .reset_index(name="count")
-    )
-
-    _chart = (
-        alt.Chart(_hist)
-        .mark_bar(color="#f38ba8")
-        .encode(
-            x=alt.X("bucket:O", title="Days Overdue", sort=_labels),
-            y=alt.Y("count:Q", title="Units"),
-            tooltip=["bucket:O", "count:Q"],
-        )
-        .properties(
-            width="container",
-            height=220,
-            title="Active Listings with Past-Due Turn ETA",
+    _turns["bucket"] = _turns["days_until"].apply(
+        lambda d: (
+            "Past Due"
+            if d is not None and d < 0
+            else (
+                "This Month"
+                if d is not None and d <= (_month_end - _today).days
+                else "Future"
+            )
         )
     )
 
-    _top10 = (
-        _overdue[["unit_number", "metro_code", "turn_eta", "days_overdue", "rent"]]
-        .nlargest(10, "days_overdue")
-        .copy()
-    )
-    _top10["turn_eta"] = _top10["turn_eta"].dt.strftime("%Y-%m-%d")
-    _top10["rent"] = _top10["rent"].map("${:,.0f}".format)
-    _top10 = _top10.rename(columns={
-        "unit_number": "Unit", "metro_code": "Metro",
-        "turn_eta": "Turn ETA", "days_overdue": "Days Overdue", "rent": "Rent",
-    })
+    _pipeline_summary = _turns.groupby("bucket").size().reset_index(name="count")
 
-    mo.vstack([
-        mo.md("""### 2b — Overdue ETA Analysis
-
-    > **Note:** These units are still actively listed despite a turn ETA in the past. This could mean turns are running longer than estimated — or it may reflect an opportunity to improve turn_eta hygiene once a unit is leased or re-listed. Worth asking the team about.
-    """),
-        _chart,
-        mo.md("**10 Most Overdue Units:**"),
-        mo.ui.table(_top10),
-    ])
-    return
-
-
-@app.cell
-def _(alt, df_snap, mo, pd):
-    """2c: Marketing lead time — how far ahead of turn are units listed?"""
-    _df = df_snap[
-        df_snap["turn_eta"].notna() & df_snap["listing_date"].notna()
-    ].copy()
-    _df["days_lead"] = (_df["turn_eta"] - _df["listing_date"]).dt.days
-
-    _bins = [-9_999, -30, -14, 0, 14, 30, 60, 90, 9_999]
-    _labels = ["< −30", "−30–−14", "−14–0", "0–14", "15–30", "31–60", "61–90", "90+"]
-    _df["bucket"] = pd.cut(_df["days_lead"], bins=_bins, labels=_labels)
-    _hist = _df.groupby("bucket", observed=True).size().reset_index(name="count")
-
-    _avg = _df["days_lead"].mean()
-    _n_turn = df_snap["turn_eta"].notna().sum()
-    _same_day = int(
-        (
-            df_snap["available_date"].notna()
-            & df_snap["turn_eta"].notna()
-            & (df_snap["available_date"] == df_snap["turn_eta"])
-        ).sum()
-    )
-    _pct_same = _same_day / _n_turn * 100 if _n_turn > 0 else 0.0
-
-    _chart = (
-        alt.Chart(_hist)
-        .mark_bar(color="#89b4fa")
-        .encode(
-            x=alt.X("bucket:O", title="Days (turn_eta − listing_date)", sort=_labels),
-            y=alt.Y("count:Q", title="Units"),
-            tooltip=["bucket:O", "count:Q"],
-        )
-        .properties(
-            width="container",
-            height=240,
-            title="Marketing Lead Time Before Turn Completion",
-        )
-    )
-
-    mo.vstack([
-        mo.md(f"""### 2c — Marketing Lead Time
-    **Avg lead:** {_avg:.0f} days before turn completes · **{_pct_same:.0f}%** of units set `available_date = turn_eta` exactly (turn completion is the availability trigger). Units in the 31–60 day bucket are aggressively pre-marketed."""),
-        _chart,
-    ])
-    return
-
-
-@app.cell
-def _(df_diff_changes, mo, pd):
-    """2d: turn_eta revisions captured — queried live from diff_changes."""
-    _rev = df_diff_changes[df_diff_changes["field"] == "turn_eta"].copy()
-    _rev["old_dt"] = pd.to_datetime(_rev["old_value"], errors="coerce")
-    _rev["new_dt"] = pd.to_datetime(_rev["new_value"], errors="coerce")
-    _rev["shift_days"] = (_rev["new_dt"] - _rev["old_dt"]).dt.days
-    _rev["direction"] = _rev["shift_days"].apply(
-        lambda d: f"Earlier ({d}d) ✓" if d < 0 else f"Later (+{d}d) ✗"
-    )
-    _display = _rev[
-        ["unit_number", "old_value", "new_value", "shift_days", "direction", "computed_at"]
-    ].copy()
-    _display["computed_at"] = _display["computed_at"].dt.strftime("%Y-%m-%d %H:%M")
-    _display = _display.rename(columns={
-        "unit_number": "Unit", "old_value": "Old ETA", "new_value": "New ETA",
-        "shift_days": "Shift (days)", "direction": "Direction", "computed_at": "Changed At",
-    })
-
-    mo.vstack([
-        mo.md(f"""### 2d — ETA Revisions *(directional signal — {len(_display)} observations over 2 days)*
-    4 of 5 revisions were pull-ins (turns finished earlier than expected). Units 1299291 and 1323339 moved identically (−7 days in the same diff), suggesting batch schedule management. Present this as directional, not conclusive."""),
-        mo.ui.table(_display),
-    ])
-    return
-
-
-@app.cell
-def _(alt, df_all, df_lifecycle, mo, pd):
-    """2e: Delisted units — did they exit before or after their turn ETA?"""
-    _delisted_nums = df_lifecycle[
-        df_lifecycle["current_status"] == "delisted"
-    ]["unit_number"].tolist()
-
-    # Last-known listing row per delisted unit
-    _last = (
-        df_all[df_all["unit_number"].isin(_delisted_nums)]
-        .sort_values("fetched_at")
-        .groupby("unit_number")
-        .last()
-        .reset_index()
-    )
-    _last = _last[_last["turn_eta"].notna()].copy()
-
-    # last_seen_at from lifecycle is tz-aware; strip tz to match tz-naive turn_eta
-    _lifecycle_sub = df_lifecycle[["unit_number", "last_seen_at"]].copy()
-    _lifecycle_sub["last_seen_at"] = _lifecycle_sub["last_seen_at"].dt.tz_localize(None)
-    _last = _last.merge(_lifecycle_sub, on="unit_number")
-    _last["days_eta_vs_delist"] = (_last["turn_eta"] - _last["last_seen_at"]).dt.days
-
-    _overdue_at_exit = int((_last["days_eta_vs_delist"] < 0).sum())
-    _future_at_exit = int((_last["days_eta_vs_delist"] >= 0).sum())
-
-    # Strip plot
-    _rule_df = pd.DataFrame({"x": [0]})
-    _strip = (
-        alt.Chart(_last)
-        .mark_point(size=90, opacity=0.85)
-        .encode(
-            x=alt.X(
-                "days_eta_vs_delist:Q",
-                title="Days from Turn ETA at Delisting (negative = overdue at exit)",
-            ),
-            y=alt.value(0),
-            color=alt.condition(
-                alt.datum.days_eta_vs_delist < 0,
-                alt.value("#f38ba8"),
-                alt.value("#a6e3a1"),
-            ),
-            tooltip=[
-                alt.Tooltip("unit_number:N", title="Unit"),
-                alt.Tooltip("days_eta_vs_delist:Q", title="Days at Exit"),
-                alt.Tooltip("turn_eta:T", title="Turn ETA"),
-                alt.Tooltip("rent:Q", title="Rent", format="$,.0f"),
-            ],
-        )
-        .properties(
-            width="container",
-            height=120,
-            title="Delisted Units: Turn ETA State at Time of Delisting",
-        )
-    )
-    _rule = (
-        alt.Chart(_rule_df)
-        .mark_rule(color="#888888", strokeDash=[4, 4])
-        .encode(x="x:Q")
-    )
-
-    _table_df = _last[
-        ["unit_number", "metro_code", "turn_eta", "days_eta_vs_delist", "rent"]
-    ].sort_values("days_eta_vs_delist").copy()
-    _table_df["turn_eta"] = _table_df["turn_eta"].dt.strftime("%Y-%m-%d")
-    _table_df["rent"] = _table_df["rent"].map("${:,.0f}".format)
-    _table_df = _table_df.rename(columns={
-        "unit_number": "Unit", "metro_code": "Metro",
-        "turn_eta": "Turn ETA", "days_eta_vs_delist": "Days at Exit", "rent": "Rent",
-    })
-
-    mo.vstack([
-        mo.md(f"""### 2e — Delisted Unit Exit Analysis
-    **{_overdue_at_exit}** of {len(_last)} delisted units had an already-overdue turn ETA at delisting — the turn was nominally still in progress when the unit left the market.
-    **{_future_at_exit}** exited with a future ETA — rented before the turn was complete (demand-driven fast exits).
-    Two distinct exit modes: supply-side friction vs. pre-turn lease-up."""),
-        _strip + _rule,
-        mo.ui.table(_table_df),
-    ])
-    return
-
-
-@app.cell
-def _(mo):
-    mo.md("""
-    ---
-    ## ③ Change Intelligence
-
-    > **Key insight:** Rent barely moves — date fields move constantly. This is a company that manages availability timing, not price. That's a deliberate strategy.
-    """)
-    return
-
-
-@app.cell
-def _(alt, df_diff_changes):
-    """Field change frequency — which fields change most across all diffs."""
-    _n_diffs = int(df_diff_changes["diff_id"].nunique())
-    _freq = (
-        df_diff_changes[df_diff_changes["change_type"] == "modified"]
-        .groupby("field")
-        .size()
-        .reset_index(name="changes")
-        .sort_values("changes", ascending=False)
-    )
-
-    alt.Chart(_freq).mark_bar(color="#89b4fa").encode(
-        x=alt.X("changes:Q", title="Number of Changes (all diffs)"),
-        y=alt.Y("field:N", sort="-x", title="Field"),
-        tooltip=["field:N", "changes:Q"],
-    ).properties(
-        width="container",
-        height=max(200, len(_freq) * 30),
-        title=f"Field Change Frequency Across All {_n_diffs} Diffs",
-    )
-    return
-
-
-@app.cell
-def _(alt, df_all, df_diff_changes, mo):
-    """Most volatile units — ranked by distinct diffs appeared in."""
-    _latest_snap_id = int(df_all["snapshot_id"].max())
-    _latest = df_all[df_all["snapshot_id"] == _latest_snap_id][
-        ["unit_number", "metro_code", "rent", "bedrooms"]
-    ].copy()
-
-    _volatility = (
-        df_diff_changes.groupby("unit_number")["diff_id"]
-        .nunique()
-        .reset_index(name="diffs_appeared_in")
-        .nlargest(20, "diffs_appeared_in")
-        .merge(_latest, on="unit_number", how="left")
-    )
-
-    _chart = (
-        alt.Chart(_volatility)
-        .mark_bar(color="#cba6f7")
-        .encode(
-            x=alt.X("diffs_appeared_in:Q", title="# Diffs Appeared In"),
-            y=alt.Y("unit_number:N", sort="-x", title="Unit"),
-            tooltip=[
-                "unit_number:N",
-                "diffs_appeared_in:Q",
-                "metro_code:N",
-                alt.Tooltip("rent:Q", format="$,.0f"),
-            ],
-        )
-        .properties(width="container", height=380, title="Top 20 Most Volatile Units")
-    )
-
-    _display = _volatility.copy()
-    _display["rent"] = _display["rent"].map("${:,.0f}".format)
-    _display = _display.rename(columns={
-        "unit_number": "Unit", "diffs_appeared_in": "Diffs",
-        "metro_code": "Metro", "rent": "Rent", "bedrooms": "BR",
-    })
-
-    volatile_table = mo.ui.table(
-        _display,
-        selection="single",
-        label="Click a unit to load it in Section ④ below",
-    )
-
-    mo.vstack([
-        mo.md("### Most Volatile Units"),
-        _chart,
-        volatile_table,
-    ])
-    return (volatile_table,)
-
-
-@app.cell
-def _(df_diff_changes, mo):
-    """Rent stability — all rent changes in full."""
-    _n_diffs = int(df_diff_changes["diff_id"].nunique())
-    _rent = (
-        df_diff_changes[
-            (df_diff_changes["change_type"] == "modified")
-            & (df_diff_changes["field"] == "rent")
-        ][["unit_number", "computed_at", "old_value", "new_value"]]
-        .copy()
-    )
-    _rent["Δ"] = (
-        _rent["new_value"].astype(float) - _rent["old_value"].astype(float)
-    ).map("${:+,.0f}".format)
-    _rent["old_value"] = _rent["old_value"].astype(float).map("${:,.0f}".format)
-    _rent["new_value"] = _rent["new_value"].astype(float).map("${:,.0f}".format)
-    _rent["computed_at"] = _rent["computed_at"].dt.strftime("%Y-%m-%d %H:%M")
-    _rent = _rent.rename(columns={
-        "unit_number": "Unit", "computed_at": "Changed At",
-        "old_value": "Old Rent", "new_value": "New Rent",
-    })
-
-    _total_mod = int(
-        (df_diff_changes["change_type"] == "modified").sum()
-    )
-    _pct = len(_rent) / _total_mod * 100 if _total_mod > 0 else 0.0
-
-    mo.vstack([
-        mo.md(f"""### Rent Stability
-    **{len(_rent)} rent changes** across all {_n_diffs} diffs — {_pct:.2f}% of all field-level modifications.
-    Pricing is the most stable dimension of this portfolio. The operational lever is date management, not discounting."""),
-        mo.ui.table(_rent),
-    ])
-    return
-
-
-@app.cell
-def _(alt, df_snap, mo):
-    """Renovation rent premium — avg rent by bedroom count and renovation status."""
-    _df = df_snap[df_snap["bedrooms"].isin([2, 3, 4])].copy()
-    _df["Renovated"] = _df["is_newly_renovated"].map(
-        {1: "Renovated", 0: "Not Renovated"}
-    )
-    _agg = (
-        _df.groupby(["bedrooms", "Renovated"])["rent"]
-        .mean()
-        .reset_index(name="avg_rent")
-    )
-    _agg["bedrooms"] = _agg["bedrooms"].astype(str) + " BR"
-
-    _chart = (
-        alt.Chart(_agg)
+    _pipe_bar = (
+        alt.Chart(_pipeline_summary, title="Turn Pipeline by Status")
         .mark_bar()
         .encode(
-            x=alt.X("bedrooms:N", title="Bedrooms"),
-            y=alt.Y(
-                "avg_rent:Q",
-                title="Avg Rent ($)",
-                scale=alt.Scale(zero=False),
+            x=alt.X(
+                "bucket:N",
+                title="Status",
+                sort=["Past Due", "This Month", "Future"],
             ),
+            y=alt.Y("count:Q", title="Units"),
             color=alt.Color(
-                "Renovated:N",
+                "bucket:N",
                 scale=alt.Scale(
-                    domain=["Renovated", "Not Renovated"],
-                    range=["#a6e3a1", "#585b70"],
+                    domain=["Past Due", "This Month", "Future"],
+                    range=["#d62728", "#ff7f0e", "#1f77b4"],
                 ),
+                legend=None,
             ),
-            xOffset="Renovated:N",
-            tooltip=[
-                "bedrooms:N",
-                "Renovated:N",
-                alt.Tooltip("avg_rent:Q", title="Avg Rent", format="$,.0f"),
-            ],
+            tooltip=["bucket", "count"],
         )
-        .properties(
-            width="container",
-            height=280,
-            title="Renovation Rent Premium by Bedroom Count",
-        )
+        .properties(height=250)
     )
 
-    mo.vstack([mo.md("### Renovation Rent Premium"), _chart])
+    # ETA revisions
+    _eta_revisions = query("""
+        SELECT dc.unit_number, dc.old_value, dc.new_value,
+            ROUND(JULIANDAY(dc.new_value) - JULIANDAY(dc.old_value), 1) AS shift_days,
+            d.computed_at
+        FROM diff_changes dc
+        JOIN diffs d ON dc.diff_id = d.id
+        WHERE dc.field = 'turn_eta'
+    """)
+
+    mo.vstack(
+        [
+            mo.hstack(
+                [
+                    mo.stat(
+                        label="Past Due",
+                        value=str(_turns[_turns["bucket"] == "Past Due"].shape[0]),
+                    ),
+                    mo.stat(
+                        label="This Month",
+                        value=str(
+                            _turns[_turns["bucket"] == "This Month"].shape[0]
+                        ),
+                    ),
+                    mo.stat(
+                        label="Future",
+                        value=str(_turns[_turns["bucket"] == "Future"].shape[0]),
+                    ),
+                ],
+                gap="1rem",
+            ),
+            _pipe_bar,
+            mo.md("### ETA Revisions"),
+            _eta_revisions,
+        ]
+    )
     return
 
 
-@app.cell
+@app.cell(hide_code=True)
 def _(mo):
     mo.md("""
-    ---
-    ## ④ Unit Deep-Dive
+    # 9  Marketing Lead Time
     """)
     return
 
 
-@app.cell
-def _(mo, volatile_table):
-    """Unit selector — pre-populates from volatile units table click."""
-    _selected = volatile_table.value  # DataFrame when input is DataFrame; empty if nothing selected
-    _prefill = str(_selected.iloc[0]["Unit"]) if len(_selected) > 0 else ""
-    unit_input = mo.ui.text(
-        value=_prefill,
-        placeholder="Enter unit number…",
-        label="Unit Number",
+@app.cell(hide_code=True)
+def _(alt, mo, query, selected_snap):
+    _lead = query(
+        """
+        SELECT unit_number,
+            listing_date,
+            available_date,
+            turn_eta,
+            JULIANDAY(turn_eta) - JULIANDAY(listing_date) AS days_lead
+        FROM listings
+        WHERE snapshot_id = ? AND turn_eta IS NOT NULL AND listing_date IS NOT NULL
+    """,
+        (selected_snap,),
     )
-    unit_input  # noqa: B018
+    _lead = _lead.dropna(subset=["days_lead"])
+    _lead["days_lead"] = _lead["days_lead"].astype(float)
+
+
+    def _lead_bucket(d):
+        if d < -30:
+            return "< -30 (very late)"
+        if d < -14:
+            return "-30 to -14 (late)"
+        if d < 0:
+            return "-14 to 0 (shortly after)"
+        if d < 14:
+            return "0 to 14 (just before)"
+        if d < 30:
+            return "15 to 30 (ahead)"
+        if d < 60:
+            return "31 to 60 (aggressive)"
+        if d < 90:
+            return "61 to 90 (very early)"
+        return "90+ (earliest)"
+
+
+    _lead["bucket"] = _lead["days_lead"].apply(_lead_bucket)
+
+    _lead_hist = (
+        alt.Chart(
+            _lead[["days_lead"]], title="Lead Time Distribution (days before turn)"
+        )
+        .mark_bar(opacity=0.8)
+        .encode(
+            x=alt.X(
+                "days_lead:Q",
+                bin=alt.Bin(step=14),
+                title="Days (positive = pre-listed)",
+            ),
+            y=alt.Y("count():Q", title="# Units"),
+            tooltip=["count()"],
+        )
+        .properties(width=600, height=280)
+    )
+
+    _same_day = (_lead["available_date"] == _lead["turn_eta"]).sum()
+    _avg_lead = _lead["days_lead"].mean()
+
+    mo.vstack(
+        [
+            mo.hstack(
+                [
+                    mo.stat(label="Avg Lead Days", value=f"{_avg_lead:.1f}"),
+                    mo.stat(
+                        label="Same-Day Availability", value=str(int(_same_day))
+                    ),
+                    mo.stat(label="Units w/ Lead Data", value=str(len(_lead))),
+                ],
+                gap="1rem",
+            ),
+            _lead_hist,
+        ]
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md("""
+    # 10  Listing Lifecycle & Churn
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(alt, mo, pd, query):
+    _lc = query("""
+        SELECT unit_number, first_seen_at, last_seen_at,
+            first_rent, last_rent,
+            current_status, total_snapshots,
+            last_rent - first_rent AS rent_drift
+        FROM listing_lifecycle
+    """)
+
+    _active = (_lc["current_status"] == "active").sum()
+    _delisted = (_lc["current_status"] != "active").sum()
+    _churn = _delisted / len(_lc) * 100
+
+    # Histogram of time-on-market (proxy: total_snapshots)
+    _tom_hist = (
+        alt.Chart(
+            _lc[["total_snapshots", "current_status"]],
+            title="Snapshots Seen per Unit (time-on-market proxy)",
+        )
+        .mark_bar(opacity=0.75)
+        .encode(
+            x=alt.X(
+                "total_snapshots:Q", bin=alt.Bin(maxbins=30), title="# Snapshots"
+            ),
+            y=alt.Y("count():Q", title="Units"),
+            color=alt.Color("current_status:N", legend=alt.Legend(title="Status")),
+            tooltip=["current_status", "count()"],
+        )
+        .properties(width=500, height=260)
+    )
+
+    # First vs Last rent scatter
+    _drift_df = _lc.dropna(subset=["first_rent", "last_rent"])[
+        ["first_rent", "last_rent", "current_status"]
+    ].copy()
+    _max_rent = max(_drift_df["first_rent"].max(), _drift_df["last_rent"].max())
+    _identity = pd.DataFrame({"x": [0, _max_rent], "y": [0, _max_rent]})
+
+    _scatter_rent = alt.Chart(_drift_df, title="First vs Last Rent").mark_circle(
+        opacity=0.5, size=30
+    ).encode(
+        x=alt.X("first_rent:Q", title="First Rent ($)"),
+        y=alt.Y("last_rent:Q", title="Last Rent ($)"),
+        color=alt.Color("current_status:N"),
+        tooltip=["first_rent", "last_rent", "current_status"],
+    ).properties(width=320, height=300) + alt.Chart(_identity).mark_line(
+        color="gray", strokeDash=[4, 4]
+    ).encode(x="x:Q", y="y:Q")
+
+    mo.vstack(
+        [
+            mo.hstack(
+                [
+                    mo.stat(label="Active", value=str(int(_active))),
+                    mo.stat(label="Delisted", value=str(int(_delisted))),
+                    mo.stat(label="Churn Rate", value=f"{_churn:.1f}%"),
+                ],
+                gap="1rem",
+            ),
+            mo.hstack([_tom_hist, _scatter_rent], gap="2rem"),
+        ]
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md("""
+    # 11  Unit Deep-Dive
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    unit_input = mo.ui.text(placeholder="e.g. AA-12345", label="Unit Number")
+    unit_input
     return (unit_input,)
 
 
-@app.cell
-def _(alt, df_all, df_diff_changes, json, mo, pd, unit_input):
-    """Snapshot history, change timeline chart, and similar units for selected unit."""
+@app.cell(hide_code=True)
+def _(alt, mo, query, unit_input):
     _unit = unit_input.value.strip()
 
-    if not _unit:
-        _out = mo.md(
-            "*Enter a unit number above, or click a row in the Volatile Units table.*"
-        )
-    else:
-        _rows = df_all[df_all["unit_number"] == _unit].sort_values(
-            "fetched_at", ascending=False
+    if _unit:
+        _snap_hist = query(
+            """
+            SELECT l.snapshot_id, s.fetched_at, l.rent, l.available_date,
+                l.turn_eta, l.is_available, l.is_tourable, l.metro_code
+            FROM listings l
+            JOIN snapshots s ON l.snapshot_id = s.id
+            WHERE l.unit_number = ?
+            ORDER BY s.fetched_at DESC
+        """,
+            (_unit,),
         )
 
-        if len(_rows) == 0:
-            _out = mo.md(f"*No data found for unit `{_unit}`.*")
-        else:
-            _latest_row = _rows.iloc[-1]  # oldest = first seen (for address)
-            _header = (
-                f"### Unit {_unit} — "
-                f"{_latest_row.get('address_line1', '')} · "
-                f"{_latest_row.get('city', '')} {_latest_row.get('state', '')}"
+        _change_tl = query(
+            """
+            SELECT dc.field, d.computed_at, dc.old_value, dc.new_value
+            FROM diff_changes dc
+            JOIN diffs d ON dc.diff_id = d.id
+            WHERE dc.unit_number = ? AND dc.change_type = 'modified'
+            ORDER BY d.computed_at
+        """,
+            (_unit,),
+        )
+
+        if len(_snap_hist) == 0:
+            _output = mo.callout(
+                mo.md(f"Unit **{_unit}** not found in any snapshot."), kind="warn"
             )
-
-            # --- History table ---
-            _hist = _rows[
-                [
-                    "snapshot_id", "fetched_at", "rent", "available_date",
-                    "turn_eta", "is_available", "is_tourable",
-                    "is_newly_renovated", "metro_code",
-                ]
-            ].copy()
-            _hist["fetched_at"] = _hist["fetched_at"].dt.strftime("%Y-%m-%d %H:%M")
-            _hist["available_date"] = _hist["available_date"].dt.strftime("%Y-%m-%d")
-            _hist["turn_eta"] = _hist["turn_eta"].dt.strftime("%Y-%m-%d")
-            _hist["rent"] = _hist["rent"].map("${:,.0f}".format)
-            _hist = _hist.rename(columns={
-                "snapshot_id": "Snap", "fetched_at": "Fetched At",
-                "rent": "Rent", "available_date": "Avail Date",
-                "turn_eta": "Turn ETA", "is_available": "Avail",
-                "is_tourable": "Tourable", "is_newly_renovated": "Renovated",
-                "metro_code": "Metro",
-            })
-
-            # --- Change timeline chart ---
-            _changes = df_diff_changes[
-                (df_diff_changes["unit_number"] == _unit)
-                & (df_diff_changes["change_type"] == "modified")
-            ][["field", "computed_at", "old_value", "new_value"]].copy()
-
-            if len(_changes) > 0:
-                _timeline = (
-                    alt.Chart(_changes)
-                    .mark_point(size=100, filled=True)
+        else:
+            _tl_chart = (
+                (
+                    alt.Chart(_change_tl, title=f"Change Timeline — {_unit}")
+                    .mark_point(filled=True, size=60)
                     .encode(
-                        x=alt.X("computed_at:T", title="Changed At"),
+                        x=alt.X("computed_at:T", title="Date"),
                         y=alt.Y("field:N", title="Field"),
                         color=alt.Color("field:N", legend=None),
                         tooltip=[
-                            alt.Tooltip("computed_at:T", title="When"),
-                            "field:N",
-                            alt.Tooltip("old_value:N", title="Old"),
-                            alt.Tooltip("new_value:N", title="New"),
+                            "field",
+                            "computed_at:T",
+                            "old_value",
+                            "new_value",
                         ],
                     )
                     .properties(
-                        width="container",
-                        height=max(120, _changes["field"].nunique() * 35),
-                        title=f"Change Timeline — Unit {_unit}",
+                        width=700,
+                        height=max(150, len(_change_tl["field"].unique()) * 30),
                     )
                 )
-                _timeline_section = mo.vstack([
-                    mo.md(f"**Field Changes** ({len(_changes)} recorded)"),
-                    _timeline,
-                ])
-            else:
-                _timeline_section = mo.md("*No field changes recorded for this unit.*")
+                if len(_change_tl)
+                else mo.md("*No changes recorded for this unit.*")
+            )
 
-            # --- Similar units ---
-            _similar_raw = _latest_row.get("similar") or "[]"
-            _similar_ids = json.loads(_similar_raw)
-            _latest_snap_id = int(df_all["snapshot_id"].max())
-            _sim_df = df_all[
-                df_all["unit_number"].isin(_similar_ids)
-                & (df_all["snapshot_id"] == _latest_snap_id)
-            ][["unit_number", "metro_code", "bedrooms", "rent", "turn_eta"]].copy()
-            _sim_df["rent"] = _sim_df["rent"].map("${:,.0f}".format)
-            _sim_df["turn_eta"] = pd.to_datetime(
-                _sim_df["turn_eta"], errors="coerce"
-            ).dt.strftime("%Y-%m-%d")
-            _sim_df = _sim_df.rename(columns={
-                "unit_number": "Unit", "metro_code": "Metro",
-                "bedrooms": "BR", "rent": "Rent", "turn_eta": "Turn ETA",
-            })
+            _output = mo.vstack(
+                [
+                    mo.md("### Snapshot History"),
+                    _snap_hist,
+                    mo.md("### Change Timeline"),
+                    _tl_chart,
+                ]
+            )
+    else:
+        _output = mo.md("*Enter a unit number above to drill down.*")
 
-            _out = mo.vstack([
-                mo.md(_header),
-                mo.md("**Snapshot History**"),
-                mo.ui.table(_hist),
-                _timeline_section,
-                mo.md(f"**Similar Units** ({len(_sim_df)} in latest snapshot)"),
-                mo.ui.table(_sim_df) if len(_sim_df) > 0
-                else mo.md("*No similar units found.*"),
-            ])
+    _output
+    return
 
-    _out
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md("""
+    # 12  Amenity & Feature Profile
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(alt, mo, pd, query, selected_snap):
+    _amenities = query(
+        """
+        SELECT
+            SUM(COALESCE(has_ac, 0)) AS with_ac,
+            SUM(COALESCE(dishwasher, 0)) AS with_dishwasher,
+            SUM(COALESCE(laundry_hookups, 0)) AS with_laundry,
+            SUM(COALESCE(refrigerator, 0)) AS with_fridge,
+            SUM(COALESCE(allow_cats, 0)) AS allow_cats,
+            SUM(COALESCE(allow_dogs, 0)) AS allow_dogs,
+            SUM(COALESCE(is_newly_renovated, 0)) AS renovated,
+            SUM(COALESCE(is_showable, 0)) AS showable,
+            SUM(COALESCE(is_accepting_application, 0)) AS accepting_apps,
+            SUM(COALESCE(syndicate_to_zillow, 0)) AS on_zillow,
+            SUM(COALESCE(syndicate_to_aapm, 0)) AS on_aapm,
+            COUNT(*) AS total
+        FROM listings WHERE snapshot_id = ?
+    """,
+        (selected_snap,),
+    ).iloc[0]
+
+    _total = _amenities["total"] or 1
+    _feat_df = pd.DataFrame(
+        [
+            {
+                "feature": k.replace("_", " ").title(),
+                "count": int(v),
+                "pct": round(int(v) / _total * 100, 1),
+            }
+            for k, v in _amenities.items()
+            if k != "total"
+        ]
+    ).sort_values("pct", ascending=True)
+
+    _feat_bar = (
+        alt.Chart(_feat_df, title="Feature Penetration (% of Portfolio)")
+        .mark_bar(color="steelblue")
+        .encode(
+            x=alt.X("pct:Q", title="% of Listings"),
+            y=alt.Y("feature:N", sort="-x", title=None),
+            tooltip=["feature", "count", "pct"],
+        )
+        .properties(height=350)
+    )
+
+    # Pet policy vs rent
+    _pet_df = query(
+        """
+        SELECT
+            CASE
+                WHEN allow_dogs = 1 AND allow_cats = 1 THEN 'Both'
+                WHEN allow_dogs = 1 THEN 'Dogs Only'
+                WHEN allow_cats = 1 THEN 'Cats Only'
+                ELSE 'No Pets'
+            END AS pet_policy,
+            COUNT(*) AS count,
+            ROUND(AVG(rent), 0) AS avg_rent
+        FROM listings WHERE snapshot_id = ?
+        GROUP BY pet_policy
+    """,
+        (selected_snap,),
+    )
+
+    _pet_bar = (
+        alt.Chart(_pet_df, title="Pet Policy vs Avg Rent")
+        .mark_bar()
+        .encode(
+            x=alt.X("pet_policy:N", title="Policy"),
+            y=alt.Y(
+                "avg_rent:Q", title="Avg Rent ($)", scale=alt.Scale(zero=False)
+            ),
+            color=alt.Color("pet_policy:N", legend=None),
+            tooltip=["pet_policy", "count", "avg_rent"],
+        )
+        .properties(width=280, height=280)
+    )
+
+    # Garage profile
+    _garage = query(
+        """
+        SELECT COALESCE(garage_type, 'None') AS garage_type, COUNT(*) AS count
+        FROM listings WHERE snapshot_id = ?
+        GROUP BY garage_type ORDER BY count DESC
+    """,
+        (selected_snap,),
+    )
+
+    _garage_bar = (
+        alt.Chart(_garage, title="Garage Type Profile")
+        .mark_bar(color="teal")
+        .encode(
+            x=alt.X("count:Q", title="# Listings"),
+            y=alt.Y("garage_type:N", sort="-x", title=None),
+            tooltip=["garage_type", "count"],
+        )
+        .properties(height=200)
+    )
+
+    mo.vstack(
+        [
+            _feat_bar,
+            mo.hstack([_pet_bar, _garage_bar], gap="2rem"),
+        ]
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md("""
+    # 13  Data Quality Checks
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo, pd, query, selected_snap):
+    def _run_check(name, sql, params=()):
+        try:
+            result = query(sql, params)
+            count = int(result.iloc[0, 0]) if len(result) > 0 else 0
+            return {
+                "Check": name,
+                "Count": count,
+                "Status": "PASS" if count == 0 else "FAIL",
+            }
+        except Exception as e:
+            return {"Check": name, "Count": -1, "Status": f"ERROR: {e}"}
+
+
+    _checks = [
+        _run_check(
+            "Missing rent",
+            "SELECT COUNT(*) FROM listings WHERE snapshot_id = ? AND rent IS NULL",
+            (selected_snap,),
+        ),
+        _run_check(
+            "Zero rent",
+            "SELECT COUNT(*) FROM listings WHERE snapshot_id = ? AND rent = 0",
+            (selected_snap,),
+        ),
+        _run_check(
+            "Missing coordinates (markets table)",
+            "SELECT COUNT(*) FROM markets WHERE snapshot_id = ? AND (lat IS NULL OR lon IS NULL)",
+            (selected_snap,),
+        ),
+        _run_check(
+            "Duplicate units in snapshot",
+            """SELECT COUNT(*) FROM (
+                SELECT snapshot_id, unit_number FROM listings
+                WHERE snapshot_id = ?
+                GROUP BY snapshot_id, unit_number HAVING COUNT(*) > 1
+            )""",
+            (selected_snap,),
+        ),
+        _run_check(
+            "Partial snapshots",
+            "SELECT COUNT(*) FROM snapshots WHERE is_partial = 1",
+        ),
+        _run_check(
+            "Snapshots with validation errors",
+            "SELECT COUNT(*) FROM snapshots WHERE validation_errors > 0",
+        ),
+        _run_check(
+            "Extreme rents (< $500 or > $5000)",
+            "SELECT COUNT(*) FROM listings WHERE snapshot_id = ? AND (rent < 500 OR rent > 5000)",
+            (selected_snap,),
+        ),
+        _run_check(
+            "Future listing_date",
+            "SELECT COUNT(*) FROM listings WHERE snapshot_id = ? AND listing_date > date('now')",
+            (selected_snap,),
+        ),
+        _run_check(
+            "Snapshot integrity mismatch",
+            """SELECT COUNT(*) FROM snapshots s
+               WHERE s.total_listings IS NOT NULL
+               AND s.total_listings != (SELECT COUNT(*) FROM listings l WHERE l.snapshot_id = s.id)""",
+        ),
+    ]
+
+    _dq_df = pd.DataFrame(_checks)
+    _fails = _dq_df[_dq_df["Status"] == "FAIL"]
+
+    _callout = (
+        mo.callout(
+            mo.md(
+                f"**{len(_fails)} check(s) failed:** "
+                + ", ".join(_fails["Check"].tolist())
+            ),
+            kind="danger",
+        )
+        if len(_fails) > 0
+        else mo.callout(mo.md("All checks passed."), kind="success")
+    )
+
+    mo.vstack([_callout, _dq_df])
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md("""
+    # 14  Occupancy Analysis
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(alt, mo, pd, query, selected_snap):
+    _occ_snap = query(
+        """
+        SELECT
+            SUM(m.total)                                    AS portfolio_total,
+            SUM(m.list_total)                               AS total_listed,
+            SUM(m.total) - SUM(m.list_total)                AS total_occupied,
+            ROUND(
+                100.0 * (SUM(m.total) - SUM(m.list_total)) / NULLIF(SUM(m.total), 0),
+                1
+            )                                               AS occupancy_pct
+        FROM markets m
+        WHERE m.snapshot_id = ?
+        """,
+        (selected_snap,),
+    ).iloc[0]
+
+    _occ_metro = query(
+        """
+        SELECT
+            m.metro_code,
+            m.name,
+            m.total,
+            m.list_total,
+            m.total - m.list_total                          AS occupied,
+            ROUND(
+                100.0 * (m.total - m.list_total) / NULLIF(m.total, 0),
+                1
+            )                                               AS occupancy_pct
+        FROM markets m
+        WHERE m.snapshot_id = ?
+          AND m.total > 0
+        ORDER BY occupancy_pct DESC
+        """,
+        (selected_snap,),
+    )
+
+    _occ_trend = query(
+        """
+        SELECT
+            s.fetched_at,
+            SUM(m.total)                                    AS portfolio_total,
+            SUM(m.list_total)                               AS total_listed,
+            ROUND(
+                100.0 * (SUM(m.total) - SUM(m.list_total)) / NULLIF(SUM(m.total), 0),
+                1
+            )                                               AS occupancy_pct
+        FROM markets m
+        JOIN snapshots s ON s.id = m.snapshot_id
+        GROUP BY m.snapshot_id
+        ORDER BY s.fetched_at
+        """
+    )
+    _occ_trend["fetched_at"] = pd.to_datetime(_occ_trend["fetched_at"])
+
+    # KPI row
+    _occ_kpis = mo.hstack(
+        [
+            mo.stat(
+                label="Portfolio Homes",
+                value=f"{int(_occ_snap['portfolio_total']):,}",
+            ),
+            mo.stat(
+                label="Listed / Vacant",
+                value=f"{int(_occ_snap['total_listed']):,}",
+            ),
+            mo.stat(
+                label="Occupied",
+                value=f"{int(_occ_snap['total_occupied']):,}",
+            ),
+            mo.stat(
+                label="Occupancy Rate",
+                value=f"{_occ_snap['occupancy_pct']:.1f}%",
+            ),
+        ],
+        gap="1rem",
+        wrap=True,
+    )
+
+    # Bar chart — occupancy % by metro (top 30 by portfolio size)
+    _top_metros = _occ_metro.nlargest(30, "total")[
+        ["metro_code", "name", "total", "list_total", "occupied", "occupancy_pct"]
+    ]
+    _bar = (
+        alt.Chart(_top_metros)
+        .mark_bar()
+        .encode(
+            x=alt.X(
+                "occupancy_pct:Q",
+                title="Occupancy %",
+                scale=alt.Scale(domain=[0, 100]),
+            ),
+            y=alt.Y("metro_code:N", sort="-x", title="Metro"),
+            color=alt.Color(
+                "occupancy_pct:Q",
+                scale=alt.Scale(scheme="greens"),
+                legend=None,
+            ),
+            tooltip=[
+                alt.Tooltip("name:N", title="Metro"),
+                alt.Tooltip("total:Q", title="Portfolio Homes"),
+                alt.Tooltip("list_total:Q", title="Listed"),
+                alt.Tooltip("occupied:Q", title="Occupied"),
+                alt.Tooltip("occupancy_pct:Q", title="Occupancy %", format=".1f"),
+            ],
+        )
+        .properties(
+            title="Occupancy Rate by Metro (top 30 by portfolio size)",
+            height=600,
+            width=500,
+        )
+    )
+
+    # Line chart — portfolio-wide occupancy over time
+    _line = (
+        alt.Chart(_occ_trend)
+        .mark_line(point=True)
+        .encode(
+            x=alt.X("fetched_at:T", title="Snapshot Date"),
+            y=alt.Y(
+                "occupancy_pct:Q", title="Occupancy %", scale=alt.Scale(zero=False)
+            ),
+            tooltip=[
+                alt.Tooltip("fetched_at:T", title="Date", format="%Y-%m-%d %H:%M"),
+                alt.Tooltip("portfolio_total:Q", title="Portfolio Homes"),
+                alt.Tooltip("total_listed:Q", title="Listed"),
+                alt.Tooltip("occupancy_pct:Q", title="Occupancy %", format=".1f"),
+            ],
+        )
+        .properties(
+            title="Portfolio Occupancy Rate Over Time", width=700, height=250
+        )
+    )
+
+    mo.vstack(
+        [
+            _occ_kpis,
+            mo.md("### Occupancy by Metro"),
+            mo.md(
+                "> **Note:** `list_total` in the `markets` table ties exactly to the "
+                "count of rows in `listings` per snapshot/metro (verified: 0 discrepancies "
+                "across all 1,441 snapshot-metro pairs)."
+            ),
+            _bar,
+            mo.md("### Occupancy Trend"),
+            _line,
+        ]
+    )
     return
 
 
