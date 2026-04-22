@@ -20,7 +20,6 @@ def _():
 def _(Path, pd, sqlite3):
     DB_PATH = Path("data/sfr.db")
 
-
     def query(sql, params=()):
         with sqlite3.connect(DB_PATH) as conn:
             return pd.read_sql_query(sql, conn, params=params)
@@ -41,10 +40,7 @@ def _(query):
 @app.cell(hide_code=True)
 def _(mo, query, snapshots_df):
     # Snapshot selector — keys are display labels, values are snapshot IDs
-    snap_opts = {
-        row["fetched_at"][:16]: int(row["id"])
-        for _, row in snapshots_df.iterrows()
-    }
+    snap_opts = {row["fetched_at"][:16]: int(row["id"]) for _, row in snapshots_df.iterrows()}
     snap_keys = list(snap_opts.keys())
     snapshot_select = mo.ui.dropdown(
         options=snap_keys,
@@ -53,9 +49,9 @@ def _(mo, query, snapshots_df):
     )
 
     # Metro filter
-    metros_all = query(
-        "SELECT DISTINCT metro_code FROM listings ORDER BY metro_code"
-    )["metro_code"].tolist()
+    metros_all = query("SELECT DISTINCT metro_code FROM listings ORDER BY metro_code")[
+        "metro_code"
+    ].tolist()
     metro_select = mo.ui.multiselect(options=metros_all, label="Metro filter")
 
     # Bedroom filter
@@ -114,18 +110,14 @@ def _(mo, query, selected_snap):
 
     mo.hstack(
         [
-            mo.stat(
-                label="Active Listings", value=f"{int(_kpi['active_listings']):,}"
-            ),
+            mo.stat(label="Active Listings", value=f"{int(_kpi['active_listings']):,}"),
             mo.stat(label="Delisted (all-time)", value=f"{int(_lc):,}"),
             mo.stat(label="Metros Covered", value=str(int(_kpi["metros"]))),
             mo.stat(label="States Covered", value=str(int(_kpi["states"]))),
             mo.stat(label="Zip Codes", value=str(int(_kpi["zip_codes"]))),
             mo.stat(label="Avg Rent", value=f"${int(_kpi['avg_rent']):,}"),
             mo.stat(label="Tourable Units", value=f"{int(_kpi['tourable']):,}"),
-            mo.stat(
-                label="With Price Drop", value=f"{int(_kpi['with_price_drop']):,}"
-            ),
+            mo.stat(label="With Price Drop", value=f"{int(_kpi['with_price_drop']):,}"),
         ],
         gap="1rem",
         wrap=True,
@@ -278,9 +270,7 @@ def _(alt, mo, query, selected_snap):
     )
 
     if len(_reno_df) > 0:
-        _reno_df["label"] = _reno_df["renovated"].map(
-            {1: "Renovated", 0: "Standard"}
-        )
+        _reno_df["label"] = _reno_df["renovated"].map({1: "Renovated", 0: "Standard"})
         _reno_viz = (
             alt.Chart(
                 _reno_df[["bedrooms", "label", "count", "avg_rent", "avg_sqft"]],
@@ -289,9 +279,7 @@ def _(alt, mo, query, selected_snap):
             .mark_bar()
             .encode(
                 x=alt.X("bedrooms:O", title="Bedrooms"),
-                y=alt.Y(
-                    "avg_rent:Q", title="Avg Rent ($)", scale=alt.Scale(zero=False)
-                ),
+                y=alt.Y("avg_rent:Q", title="Avg Rent ($)", scale=alt.Scale(zero=False)),
                 color=alt.Color("label:N", legend=alt.Legend(title="Type")),
                 xOffset="label:N",
                 tooltip=["bedrooms", "label", "count", "avg_rent", "avg_sqft"],
@@ -402,14 +390,9 @@ def _(alt, mo, pd, query, selected_snap):
     _bot = _comp_detail.tail(20)
     _div_df = pd.concat([_top, _bot]).drop_duplicates()
     _div_df["label"] = (
-        _div_df["postal_code"].astype(str)
-        + " "
-        + _div_df["bedrooms"].astype(str)
-        + "BR"
+        _div_df["postal_code"].astype(str) + " " + _div_df["bedrooms"].astype(str) + "BR"
     )
-    _div_df["color"] = _div_df["premium"].apply(
-        lambda x: "above" if x > 0 else "below"
-    )
+    _div_df["color"] = _div_df["premium"].apply(lambda x: "above" if x > 0 else "below")
 
     _div_chart = (
         alt.Chart(
@@ -422,9 +405,7 @@ def _(alt, mo, pd, query, selected_snap):
             y=alt.Y("label:N", sort="-x", title=None),
             color=alt.Color(
                 "color:N",
-                scale=alt.Scale(
-                    domain=["above", "below"], range=["#2ca02c", "#d62728"]
-                ),
+                scale=alt.Scale(domain=["above", "below"], range=["#2ca02c", "#d62728"]),
                 legend=alt.Legend(title="Position"),
             ),
             tooltip=["label", "state", "premium"],
@@ -462,12 +443,8 @@ def _(alt, pd, query):
         .mark_line(point=True)
         .encode(
             x=alt.X("fetched_at:T", title="Date"),
-            y=alt.Y(
-                "actual_listings:Q", title="Listings", scale=alt.Scale(zero=False)
-            ),
-            color=alt.condition(
-                alt.datum.is_partial, alt.value("orange"), alt.value("steelblue")
-            ),
+            y=alt.Y("actual_listings:Q", title="Listings", scale=alt.Scale(zero=False)),
+            color=alt.condition(alt.datum.is_partial, alt.value("orange"), alt.value("steelblue")),
             tooltip=["fetched_at:T", "actual_listings", "is_partial"],
         )
         .properties(width=700, height=300)
@@ -494,9 +471,7 @@ def _(alt, mo, query):
         ORDER BY changes DESC
     """)
     _total_changes = _field_changes["changes"].sum()
-    _field_changes["pct"] = (
-        _field_changes["changes"] / _total_changes * 100
-    ).round(1)
+    _field_changes["pct"] = (_field_changes["changes"] / _total_changes * 100).round(1)
 
     _field_bar = (
         alt.Chart(
@@ -571,9 +546,7 @@ def _(alt, mo, pd, query):
     _rc_kpi = mo.hstack(
         [
             mo.stat(label="Total Rent Changes", value=str(len(_rent_changes))),
-            mo.stat(
-                label="Avg Change", value=f"${_rent_changes['delta'].mean():.0f}"
-            ),
+            mo.stat(label="Avg Change", value=f"${_rent_changes['delta'].mean():.0f}"),
             mo.stat(
                 label="Largest Decrease",
                 value=f"${_rent_changes['delta'].min():.0f}",
@@ -595,9 +568,7 @@ def _(alt, mo, pd, query):
         .encode(
             x=alt.X("delta:Q", title="Δ Rent ($)"),
             y=alt.Y("unit_number:N", title=None, axis=None),
-            color=alt.condition(
-                alt.datum.delta > 0, alt.value("green"), alt.value("crimson")
-            ),
+            color=alt.condition(alt.datum.delta > 0, alt.value("green"), alt.value("crimson")),
             tooltip=["unit_number", "delta", "computed_at:T"],
         )
         .properties(
@@ -640,7 +611,6 @@ def _(alt, mo, pd, query, selected_snap):
         lambda x: x.days if hasattr(x, "days") else None
     )
 
-
     def _bucket(d):
         if d is None:
             return "Unknown"
@@ -657,16 +627,11 @@ def _(alt, mo, pd, query, selected_snap):
             return "This Month"
         return "Future"
 
-
     _turns["bucket"] = _turns["days_until"].apply(
         lambda d: (
             "Past Due"
             if d is not None and d < 0
-            else (
-                "This Month"
-                if d is not None and d <= (_month_end - _today).days
-                else "Future"
-            )
+            else ("This Month" if d is not None and d <= (_month_end - _today).days else "Future")
         )
     )
 
@@ -715,9 +680,7 @@ def _(alt, mo, pd, query, selected_snap):
                     ),
                     mo.stat(
                         label="This Month",
-                        value=str(
-                            _turns[_turns["bucket"] == "This Month"].shape[0]
-                        ),
+                        value=str(_turns[_turns["bucket"] == "This Month"].shape[0]),
                     ),
                     mo.stat(
                         label="Future",
@@ -759,7 +722,6 @@ def _(alt, mo, query, selected_snap):
     _lead = _lead.dropna(subset=["days_lead"])
     _lead["days_lead"] = _lead["days_lead"].astype(float)
 
-
     def _lead_bucket(d):
         if d < -30:
             return "< -30 (very late)"
@@ -777,13 +739,10 @@ def _(alt, mo, query, selected_snap):
             return "61 to 90 (very early)"
         return "90+ (earliest)"
 
-
     _lead["bucket"] = _lead["days_lead"].apply(_lead_bucket)
 
     _lead_hist = (
-        alt.Chart(
-            _lead[["days_lead"]], title="Lead Time Distribution (days before turn)"
-        )
+        alt.Chart(_lead[["days_lead"]], title="Lead Time Distribution (days before turn)")
         .mark_bar(opacity=0.8)
         .encode(
             x=alt.X(
@@ -805,9 +764,7 @@ def _(alt, mo, query, selected_snap):
             mo.hstack(
                 [
                     mo.stat(label="Avg Lead Days", value=f"{_avg_lead:.1f}"),
-                    mo.stat(
-                        label="Same-Day Availability", value=str(int(_same_day))
-                    ),
+                    mo.stat(label="Same-Day Availability", value=str(int(_same_day))),
                     mo.stat(label="Units w/ Lead Data", value=str(len(_lead))),
                 ],
                 gap="1rem",
@@ -848,9 +805,7 @@ def _(alt, mo, pd, query):
         )
         .mark_bar(opacity=0.75)
         .encode(
-            x=alt.X(
-                "total_snapshots:Q", bin=alt.Bin(maxbins=30), title="# Snapshots"
-            ),
+            x=alt.X("total_snapshots:Q", bin=alt.Bin(maxbins=30), title="# Snapshots"),
             y=alt.Y("count():Q", title="Units"),
             color=alt.Color("current_status:N", legend=alt.Legend(title="Status")),
             tooltip=["current_status", "count()"],
@@ -936,9 +891,7 @@ def _(alt, mo, query, unit_input):
         )
 
         if len(_snap_hist) == 0:
-            _output = mo.callout(
-                mo.md(f"Unit **{_unit}** not found in any snapshot."), kind="warn"
-            )
+            _output = mo.callout(mo.md(f"Unit **{_unit}** not found in any snapshot."), kind="warn")
         else:
             _tl_chart = (
                 (
@@ -1056,9 +1009,7 @@ def _(alt, mo, pd, query, selected_snap):
         .mark_bar()
         .encode(
             x=alt.X("pet_policy:N", title="Policy"),
-            y=alt.Y(
-                "avg_rent:Q", title="Avg Rent ($)", scale=alt.Scale(zero=False)
-            ),
+            y=alt.Y("avg_rent:Q", title="Avg Rent ($)", scale=alt.Scale(zero=False)),
             color=alt.Color("pet_policy:N", legend=None),
             tooltip=["pet_policy", "count", "avg_rent"],
         )
@@ -1117,7 +1068,6 @@ def _(mo, pd, query, selected_snap):
         except Exception as e:
             return {"Check": name, "Count": -1, "Status": f"ERROR: {e}"}
 
-
     _checks = [
         _run_check(
             "Missing rent",
@@ -1174,10 +1124,7 @@ def _(mo, pd, query, selected_snap):
 
     _callout = (
         mo.callout(
-            mo.md(
-                f"**{len(_fails)} check(s) failed:** "
-                + ", ".join(_fails["Check"].tolist())
-            ),
+            mo.md(f"**{len(_fails)} check(s) failed:** " + ", ".join(_fails["Check"].tolist())),
             kind="danger",
         )
         if len(_fails) > 0
@@ -1316,9 +1263,7 @@ def _(alt, mo, pd, query, selected_snap):
         .mark_line(point=True)
         .encode(
             x=alt.X("fetched_at:T", title="Snapshot Date"),
-            y=alt.Y(
-                "occupancy_pct:Q", title="Occupancy %", scale=alt.Scale(zero=False)
-            ),
+            y=alt.Y("occupancy_pct:Q", title="Occupancy %", scale=alt.Scale(zero=False)),
             tooltip=[
                 alt.Tooltip("fetched_at:T", title="Date", format="%Y-%m-%d %H:%M"),
                 alt.Tooltip("portfolio_total:Q", title="Portfolio Homes"),
@@ -1326,9 +1271,7 @@ def _(alt, mo, pd, query, selected_snap):
                 alt.Tooltip("occupancy_pct:Q", title="Occupancy %", format=".1f"),
             ],
         )
-        .properties(
-            title="Portfolio Occupancy Rate Over Time", width=700, height=250
-        )
+        .properties(title="Portfolio Occupancy Rate Over Time", width=700, height=250)
     )
 
     mo.vstack(

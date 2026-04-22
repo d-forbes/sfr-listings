@@ -290,9 +290,7 @@ def markets_fetch(
         zip_list = ["78701", "78702", "78703", "90210", "10001"]
 
     if not config.RENTCAST_API_KEY:
-        raise click.ClickException(
-            "RENTCAST_API_KEY not found. Please set it in your .env file."
-        )
+        raise click.ClickException("RENTCAST_API_KEY not found. Please set it in your .env file.")
 
     client = RentCastClient()
     all_data: list[dict[str, Any]] = []

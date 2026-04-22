@@ -512,9 +512,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
     if _table_exists(conn, "listing_lifecycle"):
         count = conn.execute("SELECT COUNT(*) FROM listing_lifecycle").fetchone()[0]
         if count == 0:
-            existing_snaps = conn.execute(
-                "SELECT COUNT(*) FROM snapshots"
-            ).fetchone()[0]
+            existing_snaps = conn.execute("SELECT COUNT(*) FROM snapshots").fetchone()[0]
             if existing_snaps > 0:
                 logger.info(
                     "Migrating: backfilling listing_lifecycle from %d snapshots", existing_snaps
